@@ -1,8 +1,6 @@
-use std::collections::HashSet;
-
 use actix_web::{web, HttpRequest, HttpResponse, Responder};
-use futures::StreamExt;
 use mongodb::bson::{doc, DateTime as BsonDateTime};
+use serde::Deserialize;
 
 use crate::app_state::AppState;
 use crate::auth::{verify_token, AuthClaims};
@@ -34,52 +32,45 @@ fn verify_request_claims(data: &web::Data<AppState>, req: &HttpRequest) -> Resul
         .map_err(|_| HttpResponse::Unauthorized().body("Invalid or expired token"))
 }
 
-pub async fn list_users(
+#[derive(Debug, Deserialize)]
+pub struct LookupUserQuery {
+    pub username: Option<String>,
+}
+
+/// Exact username lookup for friend discovery (no full directory).
+pub fn normalize_lookup_username(raw: Option<&str>) -> Option<String> {
+    let username = raw.unwrap_or("").trim().to_lowercase();
+    if username.is_empty() {
+        None
+    } else {
+        Some(username)
+    }
+}
+
+pub async fn lookup_user(
     data: web::Data<AppState>,
     req: HttpRequest,
+    query: web::Query<LookupUserQuery>,
 ) -> impl Responder {
     if let Err(response) = verify_request_claims(&data, &req) {
         return response;
     }
 
-    let users_col = data.db.collection::<User>("users");
-    let mut cursor = match users_col
-        .find(doc! { "username": { "$exists": true, "$ne": "" } }, None)
-        .await
-    {
-        Ok(cursor) => cursor,
-        Err(e) => {
-            return HttpResponse::InternalServerError().json(serde_json::json!({
-                "error": "Database error",
-                "message": e.to_string()
-            }));
-        }
+    let Some(username) = normalize_lookup_username(query.username.as_deref()) else {
+        return HttpResponse::BadRequest().body("username query is required");
     };
 
-    let mut users = Vec::new();
-    let mut seen = HashSet::new();
-
-    while let Some(item) = cursor.next().await {
-        match item {
-            Ok(user) => {
-                if let Some(username) = user.username {
-                    let normalized = username.trim().to_lowercase();
-                    if !normalized.is_empty() && seen.insert(normalized.clone()) {
-                        users.push(normalized);
-                    }
-                }
-            }
-            Err(e) => {
-                return HttpResponse::InternalServerError().json(serde_json::json!({
-                    "error": "Database error",
-                    "message": e.to_string()
-                }));
-            }
-        }
+    let users_col = data.db.collection::<User>("users");
+    match users_col.find_one(doc! { "username": &username }, None).await {
+        Ok(Some(user)) => HttpResponse::Ok().json(serde_json::json!({
+            "username": user.username.unwrap_or(username),
+        })),
+        Ok(None) => HttpResponse::NotFound().body("User not found"),
+        Err(e) => HttpResponse::InternalServerError().json(serde_json::json!({
+            "error": "Database error",
+            "message": e.to_string()
+        })),
     }
-
-    users.sort_unstable();
-    HttpResponse::Ok().json(serde_json::json!({ "users": users }))
 }
 
 pub async fn save_username(
@@ -277,5 +268,25 @@ pub async fn get_user_profile(
             "error": "Database error",
             "message": e.to_string()
         })),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_lookup_username;
+
+    #[test]
+    fn normalize_lookup_username_trims_and_lowercases() {
+        assert_eq!(
+            normalize_lookup_username(Some("  Alice  ")).as_deref(),
+            Some("alice")
+        );
+    }
+
+    #[test]
+    fn normalize_lookup_username_rejects_empty() {
+        assert_eq!(normalize_lookup_username(None), None);
+        assert_eq!(normalize_lookup_username(Some("   ")), None);
+        assert_eq!(normalize_lookup_username(Some("")), None);
     }
 }

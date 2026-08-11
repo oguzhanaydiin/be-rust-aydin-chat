@@ -4,7 +4,7 @@ use crate::handlers::{friends, groups, health, otp, users, ws};
 
 pub fn configure(cfg: &mut web::ServiceConfig) {
     cfg.route("/health", web::get().to(health::get_status))
-    .route("/users", web::get().to(users::list_users))
+    .route("/users/lookup", web::get().to(users::lookup_user))
     .route("/users/me", web::get().to(users::get_my_profile))
     .route("/users/username", web::put().to(users::save_username))
     .route("/users/profile", web::put().to(users::update_profile))
